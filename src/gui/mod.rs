@@ -62,7 +62,7 @@ pub fn gui(dirs: Dirs, args: Option<Vec<String>>) -> Result<(), MintError> {
         ..Default::default()
     };
     eframe::run_native(
-        &format!("mint {}", mint_lib::built_info::GIT_VERSION.unwrap()),
+        "DRG Mint Mod Loader",
         options,
         Box::new(|cc| Ok(Box::new(App::new(cc, dirs, args)?))),
     )
@@ -160,6 +160,7 @@ pub struct App {
     self_update_rid: Option<MessageHandle<SelfUpdateProgress>>,
     original_exe_path: Option<PathBuf>,
     problematic_mod_id: Option<u32>,
+    confirm_remove: Option<usize>,
 }
 
 #[derive(Default)]
@@ -252,6 +253,7 @@ impl App {
             self_update_rid: None,
             original_exe_path: None,
             problematic_mod_id: None,
+            confirm_remove: None,
         })
     }
 
@@ -266,12 +268,14 @@ impl App {
             needs_save: bool,
             scroll_to_match: bool,
             btn_remove: Option<usize>,
+            confirm_remove: Option<usize>,
             add_deps: Option<Vec<ModSpecification>>,
         }
         let mut ctx = Ctx {
             needs_save: false,
             scroll_to_match: self.scroll_to_match,
             btn_remove: None,
+            confirm_remove: self.confirm_remove,
             add_deps: None,
         };
 
@@ -682,7 +686,7 @@ impl App {
                             .on_hover_text_at_pointer("Delete mod")
                             .clicked()
                         {
-                            ctx.btn_remove = Some(row_index);
+                            ctx.confirm_remove = Some(row_index);
                         };
                     });
 
@@ -772,6 +776,52 @@ impl App {
                     ctx.needs_save = true;
                 }
             }
+            if let Some(idx) = ctx.confirm_remove {
+                let name = profile.mods.get(idx).map(|m| match m {
+                    ModOrGroup::Individual(mc) => self
+                        .state
+                        .store
+                        .get_mod_info(&mc.spec)
+                        .map(|i| i.name.clone())
+                        .unwrap_or_else(|| mc.spec.url.clone()),
+                    ModOrGroup::Group { group_name, .. } => group_name.clone(),
+                });
+                if let Some(name) = name {
+                    let mut do_delete = false;
+                    let mut do_cancel = false;
+                    let mut open = true;
+                    egui::Window::new("Delete mod?")
+                        .collapsible(false)
+                        .resizable(false)
+                        .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+                        .open(&mut open)
+                        .show(ui.ctx(), |ui| {
+                            ui.label(format!("Remove \"{name}\" from profile?"));
+                            ui.separator();
+                            ui.horizontal(|ui| {
+                                ui.visuals_mut().widgets.hovered.weak_bg_fill =
+                                    colors::DARK_RED;
+                                ui.visuals_mut().widgets.active.weak_bg_fill =
+                                    colors::DARKER_RED;
+                                if ui.button("Delete").clicked() {
+                                    do_delete = true;
+                                }
+                                if ui.button("Cancel").clicked() {
+                                    do_cancel = true;
+                                }
+                            });
+                        });
+                    if do_delete {
+                        ctx.btn_remove = Some(idx);
+                        ctx.confirm_remove = None;
+                    } else if do_cancel || !open {
+                        ctx.confirm_remove = None;
+                    }
+                } else {
+                    ctx.confirm_remove = None;
+                }
+            }
+
             if let Some(remove) = ctx.btn_remove {
                 profile.mods.remove(remove);
                 ctx.needs_save = true;
@@ -791,6 +841,7 @@ impl App {
             self.problematic_mod_id = None;
         }
 
+        self.confirm_remove = ctx.confirm_remove;
         self.scroll_to_match = ctx.scroll_to_match;
 
         if ctx.needs_save {
@@ -1022,7 +1073,7 @@ impl App {
                             0.0,
                             TextFormat {
                                 color: ui.visuals().text_color(),
-                                underline: Stroke::new(1.0, ui.visuals().text_color()),
+                                underline: Stroke::new(1.0_f32, ui.visuals().text_color()),
                                 ..Default::default()
                             },
                         );
@@ -1758,7 +1809,9 @@ impl eframe::App for App {
                         }
 
                         ui.add_enabled_ui(self.state.config.drg_pak_path.is_some(), |ui| {
-                            let mut button = ui.button("Install mods");
+                            let mut button = ui
+                                .button("Install/Apply mods")
+                                .on_hover_text("Builds mod pak based on active mods in this profile");
                             if self.state.config.drg_pak_path.is_none() {
                                 button = button.on_disabled_hover_text(
                                     "DRG install not found. Configure it in the settings menu.",
@@ -1796,7 +1849,9 @@ impl eframe::App for App {
                         });
 
                         ui.add_enabled_ui(self.state.config.drg_pak_path.is_some(), |ui| {
-                            let mut button = ui.button("Uninstall mods");
+                            let mut button = ui
+                                .button("Uninstall mods (clean game)")
+                                .on_hover_text("Removes all mods from game (does not remove mods from this profile)");
                             if self.state.config.drg_pak_path.is_none() {
                                 button = button.on_disabled_hover_text(
                                     "DRG install not found. Configure it in the settings menu.",
@@ -1835,7 +1890,7 @@ impl eframe::App for App {
                         });
 
                         if ui
-                            .button("Update cache")
+                            .button("Check for updates")
                             .on_hover_text(
                                 "Checks for updates for all mods and updates local cache",
                             )
@@ -1859,7 +1914,7 @@ impl eframe::App for App {
                     ui.spinner();
                 }
                 if ui
-                    .button("Lint mods")
+                    .button("Mod report...")
                     .on_hover_text("Lint mods in the current profile")
                     .clicked()
                 {
@@ -1985,30 +2040,45 @@ impl eframe::App for App {
             let profile = self.state.mod_data.active_profile.clone();
 
             ui.horizontal(|ui| {
-                ui.label("Sort by: ");
-
                 let (mut sort_category, mut is_ascending) = self
                     .get_sorting_config()
                     .map(|c| (Some(c.sort_category), c.is_ascending))
                     .unwrap_or_default();
 
-                let mut clicked = ui.radio_value(&mut sort_category, None, "Manual").clicked();
-                for category in SortBy::iter() {
-                    let mut radio_label = category.as_str().to_owned();
-                    if sort_category == Some(category) {
-                        radio_label.push_str(if is_ascending { " ⏶" } else { " ⏷" });
-                    }
-                    let resp = ui.radio_value(&mut sort_category, Some(category), radio_label);
-                    if resp.clicked() {
-                        clicked = true;
-                        if resp.changed() {
-                            is_ascending = true;
-                        } else {
-                            is_ascending = !is_ascending;
+                let prev_category = sort_category;
+                let prev_ascending = is_ascending;
+
+                ui.label("Sort by:");
+                egui::ComboBox::from_id_salt("sort-by")
+                    .selected_text(
+                        sort_category.map(|c| c.as_str()).unwrap_or("Manual"),
+                    )
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut sort_category, None, "Manual");
+                        for category in SortBy::iter() {
+                            ui.selectable_value(
+                                &mut sort_category,
+                                Some(category),
+                                category.as_str(),
+                            );
                         }
-                    };
+                    });
+
+                if sort_category != prev_category {
+                    is_ascending = true;
                 }
-                if clicked {
+
+                ui.label("Order:");
+                ui.add_enabled_ui(sort_category.is_some(), |ui| {
+                    egui::ComboBox::from_id_salt("sort-order")
+                        .selected_text(if is_ascending { "Ascending" } else { "Descending" })
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut is_ascending, true, "Ascending");
+                            ui.selectable_value(&mut is_ascending, false, "Descending");
+                        });
+                });
+
+                if sort_category != prev_category || is_ascending != prev_ascending {
                     self.update_sorting_config(sort_category, is_ascending);
                 }
 
